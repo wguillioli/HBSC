@@ -1,5 +1,5 @@
 # HBSC 
-# Updated: 2026-11-06
+# Updated: 2026-11-20
 
 # setup ----------------------------------------------
 
@@ -29,6 +29,10 @@ require(patchwork)
 #library(psych)
 #require(naniar) #na vis
 #library(janitor) #cool new plots
+
+#load("./RData/hbsc_67.RData")
+#save.image("./RData/hbsc_67.RData")
+
 
 
 
@@ -1323,7 +1327,7 @@ bind_rows(lr1_roc, lr2_roc) %>%
   theme_minimal()
 
 
-## LR Coef Tables -------------------------------
+## LR Coefs -------------------------------
 
 library(gtools)
 library(knitr)
@@ -1400,6 +1404,7 @@ lr2_coef_tbl |>
 library(GGally)
 library(stats)
 
+lr1_extracted <- extract_fit_parsnip(lr1)
 lr2_extracted <- extract_fit_parsnip(lr2)
 
 ggcoef_model(lr2_extracted, 
@@ -1409,6 +1414,24 @@ ggcoef_model(lr2_extracted,
              signif_stars = FALSE,
              intercept = FALSE
              )
+
+
+### LR Coefs overlay -------------------------
+library(modelsummary)
+
+models <- list("LR1_imbalanced" = lr1_extracted, 
+               "LR2_weighted" = lr2_extracted)
+
+modelplot(models, 
+          exponentiate = TRUE,
+          ci_method = "wald",  #not coef_method as AI said       
+          coef_omit = "(Intercept)") +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray") + # Reference line for OR = 1
+  labs(title = "Overlay Coefficient Plot",
+       x = "Odds Ratio",
+       y = "Predictors") +
+  theme_minimal()
+
 
 
 
@@ -1477,16 +1500,53 @@ registerDoSEQ()
 #autoplot(rf_res1)
 
 show_best(rf1_res, metric = "roc_auc")
+select_best(rf1_res, metric = "roc_auc")
+
+# just trying stuff
+rf1_res_metrics <- collect_metrics(rf1_res)
+glimpse(rf1_res_metrics)
+select_best(rf1_res, metric = "bal_accuracy")
+
+
+#lr1_cv_results |> collect_metrics(summarize = FALSE) |> arrange(.metric)
+#rf1_res |> collect_metrics(summarize = FALSE) |> arrange(.metric)
+#rf1_res |> collect_metrics() |> arrange(.metric)
 
 # finalize wkflow to get final fit
 final_rf1_wflow <- finalize_workflow(
   rf1_wflow, 
-  select_best(rf1_res, metric = "roc_auc"))
+  select_best(rf1_res, metric = "bal_accuracy"))
+  #select_best(rf1_res, metric = "roc_auc"))
 
 rf1 <- fit(final_rf1_wflow, data = train)
 
 eval_mdl(rf1)
 eval_test(rf1)
+
+
+# get eval metrics for folds for rf1 since i failed to do so above
+best_rf_params <- select_best(rf1_res, metric = "roc_auc")
+final_rf_wflow <- finalize_workflow(rf1_wflow, best_rf_params)
+
+final_resample_results <- fit_resamples(
+  final_rf_wflow,
+  resamples = folds,
+  metrics = metric_set(bal_accuracy, accuracy, roc_auc),
+  control = control_resamples(save_workflow = TRUE, verbose = TRUE)
+)
+
+all_fold_metrics <- collect_metrics(final_resample_results, summarize = FALSE)
+all_fold_metrics |> arrange(.metric)
+
+# # Isolate just the ROC AUC for each fold
+# fold_by_fold_auc <- all_fold_metrics |> 
+#   dplyr::filter(.metric == "roc_auc") |> 
+#   dplyr::select(id, .metric, .estimate)
+# 
+# # View your results
+# print(fold_by_fold_auc)
+
+
 
 
 ## RF2 tuned weighted -------------------
@@ -1505,7 +1565,7 @@ rf2_params <- extract_parameter_set_dials(rf2_wflow) |>
 
 rf2_grid <- grid_random(rf2_params, size = 1000)
 dim(rf2_grid)
-#summary(rf_grid)
+summary(rf2_grid)
 
 num_cores <- detectCores() - 1 
 my_cluster <- makeCluster(num_cores)
@@ -1521,7 +1581,7 @@ rf2_res <- tune_grid(
     metrics = metric_set(bal_accuracy, accuracy, roc_auc),
     control = control_grid(verbose = TRUE) # Shows progress bars in the console
   )
-print(Sys.time() - start) #18 hrs
+print(Sys.time() - start) #
 
 stopCluster(my_cluster)
 registerDoSEQ()
@@ -1529,13 +1589,18 @@ registerDoSEQ()
 #autoplot(rf_res2)
 
 show_best(rf2_res, metric = "roc_auc")
+select_best(rf2_res, metric = "roc_auc")
+
+select_best(rf2_res, metric = "bal_accuracy")
 
 # finalize wkflow to get final fit
 final_rf2_wflow <- finalize_workflow(
   rf2_wflow, 
-  select_best(rf2_res, metric = "roc_auc"))
+  select_best(rf2_res, metric = "bal_accuracy"))
+  #select_best(rf2_res, metric = "roc_auc"))
 
 rf2 <- fit(final_rf2_wflow, data = train_weighted)
+rf2
 
 eval_mdl(rf2)
 eval_test(rf2)
@@ -1582,6 +1647,7 @@ rf3_params <- extract_parameter_set_dials(rf3_wflow) |>
 
 rf3_grid <- grid_random(rf3_params, size = 1000)
 dim(rf3_grid)
+summary(rf3_grid)
 
 num_cores <- detectCores() - 1 
 my_cluster <- makeCluster(num_cores)
@@ -1609,17 +1675,98 @@ View(tune_metrics)
 # can use ggplot to plot but won't
 
 show_best(rf3_res, metric = "roc_auc")
+select_best(rf3_res, metric = "roc_auc")
+#show_best(rf3_res, metric = "roc_auc") |> slice(5)
+
+select_best(rf3_res, metric = "bal_accuracy")
 
 # finalize wkflow to get final fit
 final_rf3_wflow <- finalize_workflow(
   rf3_wflow, 
-  select_best(rf3_res, metric = "roc_auc"))
+  select_best(rf3_res, metric = "bal_accuracy"))
+  #select_best(rf3_res, metric = "roc_auc"))
 
 rf3 <- fit(final_rf3_wflow, data = train_weighted)
 
 eval_mdl(rf3)
 eval_test(rf3)
 
+
+## RF combined mdl results ----------------------
+
+# just print all rfs eval metrics
+bind_rows(
+eval_mdl(rf0) |> mutate (rf = "RF0"),
+eval_mdl(rf1) |> mutate (rf = "RF1"),
+eval_mdl(rf2) |> mutate (rf = "RF2"),
+eval_mdl(rf3) |> mutate (rf = "RF3")
+) |>
+  arrange(.metric, rf) |>
+  rename(train = train_estimate,
+         test = test_estimate) |>
+  pivot_wider(names_from = .metric,
+              values_from = c(train, test),
+              names_glue = "{.value}_{.metric}"
+              )
+
+bind_rows(
+  eval_test(rf0) |> mutate (rf = "RF0"),
+  eval_test(rf1) |> mutate (rf = "RF1"),
+  eval_test(rf2) |> mutate (rf = "RF2"),
+  eval_test(rf3) |> mutate (rf = "RF3")
+) |>
+  mutate(class = str_remove(class, "mentalissue_")) |>
+  arrange(class, rf) |>
+  pivot_wider(names_from = class,
+              values_from = c(f_meas, precision, recall),
+              names_glue = "{class}_{.value}"
+  ) |>
+  select(rf, starts_with("YES"), starts_with("NO"))
+
+
+## RF ROCS -----------------
+rf0_roc <- augment(rf0, new_data = test) %>% 
+  roc_curve(truth = mentalissue, .pred_No) %>% 
+  mutate(model = "rf0")
+
+rf1_roc <- augment(rf1, new_data = test) %>% 
+  roc_curve(truth = mentalissue, .pred_No) %>% 
+  mutate(model = "rf1")
+
+rf2_roc <- augment(rf2, new_data = test) %>% 
+  roc_curve(truth = mentalissue, .pred_No) %>% 
+  mutate(model = "rf2")
+
+rf3_roc <- augment(rf3, new_data = test) %>% 
+  roc_curve(truth = mentalissue, .pred_No) %>% 
+  mutate(model = "rf4")
+
+
+bind_rows(rf0_roc, rf1_roc, rf2_roc, rf3_roc) %>% 
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(linewidth = 1.2, alpha = 0.4) +
+  geom_abline(lty = 3, color = "gray50") +  
+  coord_equal() +
+  labs(
+    title = "RF ROCs (test)",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+
+
+# ROCS Best of each -----------------
+
+bind_rows(tree2_roc, lr2_roc, rf3_roc) %>% 
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(linewidth = 1.2, alpha = 0.4) +
+  geom_abline(lty = 3, color = "gray50") +  
+  coord_equal() +
+  labs(
+    title = "ROCs smashdown (test)",
+    color = "Model"
+  ) +
+  theme_minimal()
 
 
 
@@ -1773,9 +1920,6 @@ combined_sv_lr + plot_annotation(title = "Tree2 Waterfall of YES vs NO")
 
 
 
-
-
-
 ## SHAP on LRs ------------------------
 
 lr1_ks <- kernelshap(
@@ -1835,12 +1979,103 @@ combined_sv_lr <- p1 + p2
 combined_sv_lr + plot_annotation(title = "LR Waterfall of YES vs NO")
 
 
+## SHAP on RFs ------------------------
 
-#load("./RData/hbsc_20261103.RData")
-save.image("./RData/hbsc_67.RData")
+num_cores <- detectCores() - 1 
+my_cluster <- makeCluster(num_cores)
+registerDoParallel(my_cluster)
+print(my_cluster)
+
+(start <- Sys.time())
+rf0_ks <- kernelshap(
+  rf0,
+  X = X_explain, 
+  bg_X = X_background, 
+  pred_fun = pf_log_odds
+)
+print(Sys.time() - start) #13 hrs
+
+(start <- Sys.time())
+rf1_ks <- kernelshap(
+  rf1,
+  X = X_explain, 
+  bg_X = X_background, 
+  pred_fun = pf_log_odds
+)
+print(Sys.time() - start) #1.5 hrs
+
+(start <- Sys.time())
+rf2_ks <- kernelshap(
+  rf2,
+  X = X_explain, 
+  bg_X = X_background, 
+  pred_fun = pf_log_odds
+)
+print(Sys.time() - start) # 5 hrs
+
+(start <- Sys.time())
+rf3_ks <- kernelshap(
+  rf3,
+  X = X_explain, 
+  bg_X = X_background, 
+  pred_fun = pf_log_odds
+)
+print(Sys.time() - start) # 20 hrs?
+
+stopCluster(my_cluster)
+registerDoSEQ()
+
+rf0_sv <- shapviz(rf0_ks)
+rf1_sv <- shapviz(rf1_ks)
+rf2_sv <- shapviz(rf2_ks)
+rf3_sv <- shapviz(rf3_ks)
+
+# vip all rfs
+p0 <- sv_importance(rf0_sv, show_numbers = TRUE) + theme_minimal() + ggtitle("rf0")
+p1 <- sv_importance(rf1_sv, show_numbers = TRUE) + theme_minimal() + ggtitle("rf1")
+p2 <- sv_importance(rf2_sv, show_numbers = TRUE) + theme_minimal() + ggtitle("rf2")
+p3 <- sv_importance(rf3_sv, show_numbers = TRUE) + theme_minimal() + ggtitle("rf3")
+
+combined_sv_rfs <- p0 + p1 + p2 + p3
+combined_sv_rfs + plot_annotation(title = "sv_importance all RFs")
+
+# bees all rfs
+p0 <- sv_importance(rf0_sv, kind = "beeswarm", alpha = 0.4) + theme_minimal() + ggtitle("rf0")
+p1 <- sv_importance(rf1_sv, kind = "beeswarm", alpha = 0.4) + theme_minimal() + ggtitle("rf1")
+p2 <- sv_importance(rf2_sv, kind = "beeswarm", alpha = 0.4) + theme_minimal() + ggtitle("rf2")
+p3 <- sv_importance(rf3_sv, kind = "beeswarm", alpha = 0.4) + theme_minimal() + ggtitle("rf3")
+
+combined_sv_rfs <- p0 + p1 + p2 + p3
+combined_sv_rfs + plot_annotation(title = "sv_importance bee all RFs")
+
+# dep plots for best tree
+xvars
+for (i in 1:length(xvars)){
+  print(i)
+  p1 <- sv_dependence(rf3_sv, v = xvars[i], color_var = NULL) + theme_minimal() #no interaction color
+  p2 <- sv_dependence(rf3_sv, v = xvars[i], alpha = 0.5) + theme_minimal() #color by interaction
+  combined_dependence_plots <- p1 + p2
+  print(combined_dependence_plots)
+}
 
 
-#img_file <- paste0(prj_fldr, "RData/hbsc_20261103.RData")
-#load(file = img_file)
-#save.image(file = img_file)
+# Compare a YES with all RFs
+p0 <- sv_waterfall(rf0_sv, row_id = 277) + theme_minimal() + ggtitle("rf0")
+p1 <- sv_waterfall(rf1_sv, row_id = 277) + theme_minimal() + ggtitle("rf1")
+p2 <- sv_waterfall(rf2_sv, row_id = 277) + theme_minimal() + ggtitle("rf2")
+p3 <- sv_waterfall(rf3_sv, row_id = 277) + theme_minimal() + ggtitle("rf3")
+combined_tree_waterfalls <- p0 + p1 + p2 + p3
+combined_tree_waterfalls + plot_annotation(title = "Waterfall of same YES with all RFs")
+
+
+# Now with best RF compare a YES/NO
+p1 <- sv_waterfall(rf3_sv, row_id = 277, max_display = 15) + theme_minimal() + ggtitle("YES")
+p2 <- sv_waterfall(rf3_sv, row_id = 14, max_display = 15) + theme_minimal() + ggtitle("NO")
+combined_sv_rf <- p1 + p2
+combined_sv_rf + plot_annotation(title = "rf3 Waterfall of YES vs NO")
+
+
+
+
+
 
