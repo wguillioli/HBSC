@@ -1,5 +1,10 @@
 # HBSC 
-# Updated: 2026-11-20
+# Updated: 2026-12-12
+
+
+load("./RData/hbsc_67.RData")
+#save.image("./RData/hbsc_67.RData")
+
 
 # setup ----------------------------------------------
 
@@ -30,8 +35,6 @@ require(patchwork)
 #require(naniar) #na vis
 #library(janitor) #cool new plots
 
-#load("./RData/hbsc_67.RData")
-#save.image("./RData/hbsc_67.RData")
 
 
 
@@ -949,8 +952,8 @@ hbsc_se <- hbsc_se %>%
 
 glimpse(hbsc_se)
 
-# Set NO as the reference level
-hbsc_se$mentalissue <- relevel(hbsc_se$mentalissue, ref = "No")
+# Set No first so glm works
+hbsc_se$mentalissue <- relevel(hbsc_se$mentalissue, ref = "No") #from No on 12/13
 levels(hbsc_se$mentalissue)
 
 #split the data into train/test 
@@ -967,7 +970,7 @@ table(train$mentalissue) / nrow(train)
 table(test$mentalissue) / nrow(test)
 
 
-## train weighted ------------------
+# train weighted ------------------
 # it seems not needed anymore so will comment for now; below should do
 # train_weighted <- train |>
 #   mutate(wts = ifelse(mentalissue == "Yes", 2.70, 1.0), # is this right?
@@ -977,240 +980,99 @@ table(test$mentalissue) / nrow(test)
 # folds_weighted <- vfold_cv(train_weighted, v = 5, strata = mentalissue)
 
 
-## hbsc_se weighted ----------------
+# hbsc_se weighted ----------------
 
+# REVIEW LATER
 # add weight
-hbsc_se_weighted <- hbsc_se |>
-  mutate(wts = ifelse(mentalissue == "Yes", 2.70, 1.0), # is this right?
-         wts = importance_weights(wts))
+# hbsc_se_weighted <- hbsc_se |>
+#   mutate(wts = ifelse(mentalissue == "Yes", 2.70, 1.0), # is this right?
+#          wts = importance_weights(wts))
+# 
+# # recreate splits with weight
+# set.seed(67)
+# hbsc_se_weighted_split  <- initial_split(hbsc_se_weighted, prop = 8/10, strata = mentalissue)
+# train_weighted <- training(hbsc_se_weighted_split)
+# test_weighted <- testing(hbsc_se_weighted_split)
+# 
+# # recreated folds with weight
+# set.seed(67)
+# folds_weighted <- vfold_cv(train_weighted, v = 5, strata = mentalissue)
+  
+# train with wts ------------------------
+# it seems wts is only added to train after all so redoing on 12/14
 
-# recreate splits with weight
-set.seed(67)
-hbsc_se_weighted_split  <- initial_split(hbsc_se_weighted, prop = 8/10, strata = mentalissue)
-train_weighted <- training(hbsc_se_weighted_split)
-test_weighted <- testing(hbsc_se_weighted_split)
+# calculate minority weight
+n_No <- sum(train$mentalissue == "No")
+n_Yes <- sum(train$mentalissue == "Yes")
+minority_weight <- n_No / n_Yes
 
-# recreated folds with weight
+# add weight to train
+train_weighted <- train |>
+  mutate(
+    wts = ifelse(mentalissue == "Yes", minority_weight, 1),
+    wts = importance_weights(wts)
+  )
+
+# create new folds
 set.seed(67)
 folds_weighted <- vfold_cv(train_weighted, v = 5, strata = mentalissue)
-  
+
 
 
 
 # mdl functions -----------------------
 
-# function takes final fit and returns metrics table for train & test
-eval_mdl <- function(the_fit){
-  
-  eval_metrics <- metric_set(roc_auc, bal_accuracy, accuracy)
-  
-  train_preds <- train %>%
-    select(mentalissue) %>% 
-    bind_cols(predict(the_fit, new_data = train, type = "class"),
-              predict(the_fit, new_data = train, type = "prob"))
-  
-  train_metrics <- train_preds %>% 
-    eval_metrics(truth = mentalissue, estimate = .pred_class, .pred_Yes, event_level = "second") %>%
-    select(.metric, train_estimate = .estimate)
-  
-  test_preds <- test %>%
-    select(mentalissue) %>% 
-    bind_cols(predict(the_fit, new_data = test, type = "class"),
-              predict(the_fit, new_data = test, type = "prob"))
-  
-  test_metrics <- test_preds %>% 
-    eval_metrics(truth = mentalissue, estimate = .pred_class, .pred_Yes, event_level = "second") %>%
-    select(.metric, test_estimate = .estimate)
-  
-  return(left_join(train_metrics, test_metrics, by = ".metric"))
-}
-
-
-# function takes a fit and returns eval metrics for both classes of test set (F1, prec, recall)
-eval_test <- function(the_fit){
-  test_preds <- augment(the_fit, new_data = test)
-  test_preds
-  
-  test_metrics <- metric_set(f_meas, precision, recall)
-  
-  test_metrics_tbl <- 
-    bind_rows(test_preds %>% 
-                test_metrics(truth = mentalissue, estimate = .pred_class, event_level = "second") %>%
-                mutate(class = "mentalissue_YES"),
-              test_preds %>% 
-                test_metrics(truth = mentalissue, estimate = .pred_class, event_level = "first") %>%
-                mutate(class = "mentalissue_NO")
-    ) %>%
-    select(-.estimator) %>%
-    pivot_wider(names_from = .metric,
-                values_from = .estimate)
-  
-  return(test_metrics_tbl)
-}
-
-
-
-# Trees ----------------------
-
-## Tree0 (Vanilla) --------------------
-# Vanilla Tree with defaults and not even on folds
-
-tree0_spec <- decision_tree() |> 
-  set_engine("rpart") |> 
-  set_mode("classification")
-
-tree0 <- tree0_spec |> 
-  fit(mentalissue ~ ., data = train)
-
-eval_mdl(tree0)
-eval_test(tree0)
-
-# get the params
-tree0_eng <- tree0 |> extract_fit_engine()
-tree0_eng$control$cp #cost_complexity
-tree0_eng$control$maxdepth #tree_depth
-tree0_eng$control$minsplit #min_n
+# # function takes final fit and returns metrics table for train & test
+# eval_mdl <- function(the_fit){
+#   
+#   eval_metrics <- metric_set(roc_auc, bal_accuracy, accuracy)
+#   
+#   train_preds <- train %>%
+#     select(mentalissue) %>% 
+#     bind_cols(predict(the_fit, new_data = train, type = "class"),
+#               predict(the_fit, new_data = train, type = "prob"))
+#   
+#   train_metrics <- train_preds %>% 
+#     eval_metrics(truth = mentalissue, estimate = .pred_class, .pred_Yes, event_level = "second") %>%
+#     select(.metric, train_estimate = .estimate)
+#   
+#   test_preds <- test %>%
+#     select(mentalissue) %>% 
+#     bind_cols(predict(the_fit, new_data = test, type = "class"),
+#               predict(the_fit, new_data = test, type = "prob"))
+#   
+#   test_metrics <- test_preds %>% 
+#     eval_metrics(truth = mentalissue, estimate = .pred_class, .pred_Yes, event_level = "second") %>%
+#     select(.metric, test_estimate = .estimate)
+#   
+#   return(left_join(train_metrics, test_metrics, by = ".metric"))
+# }
+# 
+# 
+# # function takes a fit and returns eval metrics for both classes of test set (F1, prec, recall)
+# eval_test <- function(the_fit){
+#   test_preds <- augment(the_fit, new_data = test)
+#   test_preds
+#   
+#   test_metrics <- metric_set(f_meas, precision, recall)
+#   
+#   test_metrics_tbl <- 
+#     bind_rows(test_preds %>% 
+#                 test_metrics(truth = mentalissue, estimate = .pred_class, event_level = "second") %>%
+#                 mutate(class = "mentalissue_YES"),
+#               test_preds %>% 
+#                 test_metrics(truth = mentalissue, estimate = .pred_class, event_level = "first") %>%
+#                 mutate(class = "mentalissue_NO")
+#     ) %>%
+#     select(-.estimator) %>%
+#     pivot_wider(names_from = .metric,
+#                 values_from = .estimate)
+#   
+#   return(test_metrics_tbl)
+# }
 
 
 
-## Tree1 (Tuned, imbalanced) ------------------------------------------------
-# Tuned with grid
-
-tree1_spec <- 
-  decision_tree(
-    cost_complexity = tune(),
-    tree_depth = tune(), 
-    min_n = tune() 
-  ) |> 
-  set_engine("rpart") |> 
-  set_mode("classification")
-
-tree1_grid <- grid_regular(cost_complexity(),
-                           tree_depth(),
-                           min_n(range = c(2,15)), #15 predictors on train
-                           levels = 10) 
-dim(tree1_grid) #1000x3
-View(tree1_grid)
-
-num_cores <- detectCores() - 1
-my_cluster <- makeCluster(num_cores)
-registerDoParallel(my_cluster)
-print(my_cluster)
-
-set.seed(67)
-(start <- Sys.time())
-tree1_res <- tune_grid(
-  tree1_spec,
-  mentalissue ~ .,
-  resamples = folds,
-  grid = tree1_grid,
-  metrics = metric_set(bal_accuracy, roc_auc),
-  control = control_grid(verbose = TRUE) # Shows progress bars in the console
-)
-
-stopCluster(my_cluster)
-registerDoSEQ()
-print(Sys.time() - start) #45 mins
-
-tree1_metrics <- collect_metrics(tree1_res)
-View(tree1_metrics)
-
-#autoplot(tree1_res) + theme_light()
-show_best(tree1_res, metric = "roc_auc", n = 10) 
-my_chosen_params <- tibble(
-  cost_complexity = 0.00001,
-  tree_depth = 7,
-  min_n = 15
-)
-
-tree1_final_spec <- tree1_spec |>
-  finalize_model(my_chosen_params)
-
-tree1 <- tree1_final_spec |>
-  fit(mentalissue ~ ., data = train) 
-
-eval_mdl(tree1)
-eval_test(tree1)
-
-
-
-
-
-## Tree2 (Tuned, weighted)  -----------------
-# Tuned on weighted data
-
-tree2_recipe <- recipe(mentalissue ~ ., data = train_weighted) #includes wts
-
-tree2_wflow <- workflow() |> 
-  add_recipe(tree2_recipe) |> 
-  add_model(tree1_spec) |> # reuse the above
-  add_case_weights(wts) # Crucial tracks weights across resamples
-
-num_cores <- detectCores() - 1 
-my_cluster <- makeCluster(num_cores)
-registerDoParallel(my_cluster)
-print(my_cluster)
-
-(start <- Sys.time())
-set.seed(67)
-tree2_res <- tune_grid(
-  tree2_wflow,
-  resamples = folds_weighted,
-  grid = tree1_grid,
-  metrics = metric_set(bal_accuracy, roc_auc),
-  control = control_grid(verbose = TRUE) 
-) 
-print(Sys.time() - start) #45 mins
-
-stopCluster(my_cluster)
-registerDoSEQ()
-
-tree_metrics <- collect_metrics(tree2_res)
-View(tree_metrics)
-
-autoplot(tree2_res) + theme_light()
-
-show_best(tree2_res, metric = "roc_auc", n=10)
-my_chosen_params <- tibble(
-  cost_complexity = 0.001,
-  tree_depth = 7,
-  min_n = 10
-)
-
-tree2_final_wflow <- finalize_workflow(tree2_wflow, 
-                                       select_best(tree2_res, metric = "roc_auc")
-                                       #my_chosen_params
-)
-
-tree2 <- fit(tree2_final_wflow, data = train_weighted)
-
-eval_mdl(tree2)
-eval_test(tree2)
-
-
-## Trees ROCS -----------------
-tree0_roc <- augment(tree0, new_data = test) %>% 
-  roc_curve(truth = mentalissue, .pred_No) %>% 
-  mutate(model = "Tree0")
-
-tree1_roc <- augment(tree1, new_data = test) %>% 
-  roc_curve(truth = mentalissue, .pred_No) %>% 
-  mutate(model = "Tree1")
-
-tree2_roc <- augment(tree2, new_data = test) %>% 
-  roc_curve(truth = mentalissue, .pred_No) %>% 
-  mutate(model = "Tree2")
-
-bind_rows(tree0_roc, tree1_roc, tree2_roc) %>% 
-  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
-  geom_path(linewidth = 1.2, alpha = 0.8) +
-  geom_abline(lty = 3, color = "gray50") +  
-  coord_equal() +
-  labs(
-    title = "ROC Curves Trees (test)",
-    color = "Model"
-  ) +
-  theme_minimal()
 
 
 # Log Reg --------------------------
@@ -1230,12 +1092,42 @@ lr0_workflow <- workflow() |>
   add_model(lr0_spec)
 
 lr0 <- fit(lr0_workflow, data = train)
+lr0
 
-eval_mdl(lr0)
-eval_test(lr0)
+# predict, then get metrics
+# for now, manually on train and then on test
+lr0_preds <- lr0 |> 
+  augment(new_data = test) |>
+  select(c(mentalissue, starts_with(".pred")))
+
+my_metrics <- metric_set(bal_accuracy, accuracy, roc_auc)
+
+lr0_preds |>
+  my_metrics(
+    truth = mentalissue,
+    estimate = .pred_class,
+    .pred_Yes
+  ) |>
+  mutate(.estimate = 100 * .estimate)
+
+conf_mat_lr0 <- conf_mat(lr0_preds, truth = mentalissue, 
+                         estimate = .pred_class)
+conf_mat_lr0
+(14229 + 1878) / nrow(lr0_preds) #manual check for train
+(445+3548)/nrow(lr0_preds) #manual check for test
+
+roc_curve(lr0_preds, truth = mentalissue, .pred_Yes) |> autoplot()
+
+# now, for test set get prec and recall
+
+
+
+#eval_mdl(lr0)
+#eval_test(lr0)
 
 # see fit (takes a min)
 #lr0 |> extract_fit_parsnip() |> tidy(exponentiate = FALSE, conf.int = TRUE)
+
 
 
 ## LR1 (imbalanced) ----------
@@ -1264,8 +1156,32 @@ lr1_cv_results |> collect_metrics()
 lr1_final_fit <- last_fit(lr1_workflow, hbsc_se_split)
 lr1 <- extract_workflow(lr1_final_fit)
 
-eval_mdl(lr1)
-eval_test(lr1)
+#eval_mdl(lr1)
+#eval_test(lr1)
+
+# predict, then get metrics
+# for now, manually on train and then on test
+lr1_preds <- lr1 |> 
+  augment(new_data = test) |> #train o test
+  select(c(mentalissue, starts_with(".pred")))
+
+my_metrics <- metric_set(bal_accuracy, accuracy, roc_auc)
+
+lr1_preds |>
+  my_metrics(
+    truth = mentalissue,
+    estimate = .pred_class,
+    .pred_Yes
+  ) |>
+  mutate(.estimate = 100 * .estimate)
+
+conf_mat_lr1 <- conf_mat(lr1_preds, truth = mentalissue, 
+                         estimate = .pred_class)
+conf_mat_lr1
+
+roc_curve(lr1_preds, truth = mentalissue, .pred_Yes) |> autoplot()
+
+
 
 # see fit (takes a min)
 #lr1 |> extract_fit_parsnip() |> tidy(exponentiate = FALSE, conf.int = TRUE)
@@ -1276,34 +1192,59 @@ lr2_spec <- logistic_reg() |>
   set_engine("glm") %>%
   set_mode("classification")
 
-lr2_recipe <- recipe(mentalissue ~ ., data = train_weighted) # |>
- # update_role(wts, new_role = "case_weights") #ai suggestion won't work
+lr2_recipe <- recipe(mentalissue ~ ., data = train_weighted) 
 
 lr2_workflow <- workflow() |>
   add_recipe(lr2_recipe) |>
   add_model(lr2_spec) |>
-  add_case_weights(wts)
+  add_case_weights(wts) # weights!
 
 lr2_cv_results <- fit_resamples(
   lr2_workflow,
   resamples = folds_weighted,
   metrics = metric_set(bal_accuracy, roc_auc),
-  control = control_resamples(save_pred = TRUE)
+  control = control_resamples(event_level = "first", save_pred = TRUE)
 )
 
 # get metrics, overall and for each fold
-lr2_cv_results |> collect_metrics(summarize = FALSE) |> arrange(.metric)
 lr2_cv_results |> collect_metrics()
+lr2_cv_results |> collect_metrics(summarize = FALSE) |> arrange(.metric)
+
+lr2 <- fit(lr2_workflow, data = train_weighted)
+lr2
 
 # final fit and extract the model
-lr2_final_fit <- last_fit(lr2_workflow, hbsc_se_weighted_split)
-lr2 <- extract_workflow(lr2_final_fit)
+#lr2_final_fit <- last_fit(lr2_workflow, hbsc_se_weighted_split)
+#lr2 <- extract_workflow(lr2_final_fit)
 
-eval_mdl(lr2)
-eval_test(lr2)
+#eval_mdl(lr2)
+#eval_test(lr2)
+
+# predict, then get metrics
+# for now, manually on train and then on test
+lr2_preds <- lr2 |> 
+  augment(new_data = test) |> #train o test
+  select(c(mentalissue, starts_with(".pred")))
+
+my_metrics <- metric_set(bal_accuracy, accuracy, roc_auc)
+
+lr2_preds |>
+  my_metrics(
+    truth = mentalissue,
+    estimate = .pred_class,
+    .pred_Yes
+  ) |>
+  mutate(.estimate = 100 * .estimate)
+
+conf_mat_lr2 <- conf_mat(lr2_preds, truth = mentalissue, estimate = .pred_class)
+conf_mat_lr2
+
+roc_curve(lr2_preds, truth = mentalissue, .pred_Yes) |> autoplot()
+
+
 
 # see fit (takes a min)
-#lr2 |> extract_fit_parsnip() |> tidy(exponentiate = FALSE, conf.int = TRUE)
+lr2_mdl <- lr2 |> extract_fit_parsnip() |> tidy(exponentiate = FALSE, conf.int = TRUE)
 
 
 ## LR ROCS -----------------
@@ -1434,6 +1375,482 @@ modelplot(models,
 
 
 
+# Trees ----------------------
+
+## Tree0 (Vanilla) --------------------
+# Vanilla Tree with defaults and not even on folds
+
+tree0_spec <- decision_tree() |> 
+  set_engine("rpart") |> 
+  set_mode("classification")
+
+tree0 <- tree0_spec |> 
+  fit(mentalissue ~ ., data = train)
+
+#eval_mdl(tree0)
+#eval_test(tree0)
+
+# get the params
+tree0_eng <- tree0 |> extract_fit_engine()
+tree0_eng$control$cp #cost_complexity
+tree0_eng$control$maxdepth #tree_depth
+tree0_eng$control$minsplit #min_n
+
+
+
+## Tree1 (Tuned, imbalanced) ------------------------------------------------
+# Tuned with grid
+
+tree1_spec <- 
+  decision_tree(
+    cost_complexity = tune(),
+    tree_depth = tune(), 
+    min_n = tune() 
+  ) |> 
+  set_engine("rpart") |> 
+  set_mode("classification")
+
+tree1_grid <- grid_regular(cost_complexity(),
+                           tree_depth(),
+                           min_n(range = c(2,15)), #15 predictors on train
+                           levels = 3) #from 10
+dim(tree1_grid) #1000x3
+View(tree1_grid)
+
+num_cores <- detectCores() - 1
+my_cluster <- makeCluster(num_cores)
+registerDoParallel(my_cluster)
+print(my_cluster)
+
+set.seed(67)
+(start <- Sys.time())
+tree1_res <- tune_grid(
+  tree1_spec,
+  mentalissue ~ .,
+  resamples = folds,
+  grid = tree1_grid,
+  metrics = metric_set(bal_accuracy, roc_auc),
+  control = control_grid(verbose = TRUE) # Shows progress bars in the console
+)
+
+stopCluster(my_cluster)
+registerDoSEQ()
+print(Sys.time() - start) #45 mins
+
+tree1_metrics <- collect_metrics(tree1_res)
+View(tree1_metrics)
+
+#autoplot(tree1_res) + theme_light()
+show_best(tree1_res, metric = "roc_auc", n = 10) 
+my_chosen_params <- tibble(
+  cost_complexity = 0.00001,
+  tree_depth = 7,
+  min_n = 15
+)
+
+tree1_final_spec <- tree1_spec |>
+  finalize_model(my_chosen_params)
+
+tree1 <- tree1_final_spec |>
+  fit(mentalissue ~ ., data = train) 
+
+#eval_mdl(tree1)
+#eval_test(tree1)
+
+
+
+
+
+## Tree2 (Tuned, weighted)  -----------------
+# Tuned on weighted data
+
+tree2_recipe <- recipe(mentalissue ~ ., data = train_weighted) #includes wts
+
+tree2_wflow <- workflow() |> 
+  add_recipe(tree2_recipe) |> 
+  add_model(tree1_spec) |> # reuse the above
+  add_case_weights(wts) # Crucial tracks weights across resamples
+
+num_cores <- detectCores() - 1 
+my_cluster <- makeCluster(num_cores)
+registerDoParallel(my_cluster)
+print(my_cluster)
+
+(start <- Sys.time())
+set.seed(67)
+tree2_res <- tune_grid(
+  tree2_wflow,
+  resamples = folds_weighted,
+  grid = tree1_grid,
+  metrics = metric_set(bal_accuracy, roc_auc),
+  control = control_grid(verbose = TRUE) 
+) 
+print(Sys.time() - start) #45 mins
+
+stopCluster(my_cluster)
+registerDoSEQ()
+
+tree_metrics <- collect_metrics(tree2_res)
+View(tree_metrics)
+
+autoplot(tree2_res) + theme_light()
+
+show_best(tree2_res, metric = "roc_auc", n=10)
+my_chosen_params <- tibble(
+  cost_complexity = 0.001,
+  tree_depth = 7,
+  min_n = 10
+)
+
+tree2_final_wflow <- finalize_workflow(tree2_wflow, 
+                                       select_best(tree2_res, metric = "roc_auc")
+                                       #my_chosen_params
+)
+
+tree2 <- fit(tree2_final_wflow, data = train_weighted)
+
+#eval_mdl(tree2)
+#eval_test(tree2)
+
+
+# library(tidymodels)
+# library(purrr)
+# 
+# # 1. Define the metrics
+# tree_metrics <- metric_set(accuracy, bal_accuracy)
+# 
+# # 2. Put your 3 fitted models into a named list
+# models <- list(
+#   tree0 = tree0,
+#   tree1 = tree1,
+#   tree2 = tree2
+# )
+# 
+# # 3. Helper function to evaluate one model on both train and test
+# eval_model <- function(model, model_name) {
+#   
+#   train_preds <- predict(model, new_data = train, type = "class") %>%
+#     bind_cols(train %>% select(mentalissue)) %>%
+#     tree_metrics(truth = mentalissue, estimate = .pred_class) %>%
+#     mutate(dataset = "train")
+#   
+#   test_preds <- predict(model, new_data = test, type = "class") %>%
+#     bind_cols(test %>% select(mentalissue)) %>%
+#     tree_metrics(truth = mentalissue, estimate = .pred_class) %>%
+#     mutate(dataset = "test")
+#   
+#   bind_rows(train_preds, test_preds) %>%
+#     mutate(model = model_name)
+# }
+# 
+# # 4. Run across all 3 trees and format into a clean comparison table
+# results_table <- imap_dfr(models, eval_model) %>%
+#   select(model, dataset, .metric, .estimate) %>%
+#   pivot_wider(
+#     names_from = c(dataset, .metric),
+#     values_from = .estimate
+#   )
+# 
+# results_table
+
+
+
+
+## Trees ROCS -----------------
+tree0_roc <- augment(tree0, new_data = test) %>% 
+  roc_curve(truth = mentalissue, .pred_Yes) %>% 
+  mutate(model = "Tree0")
+
+tree1_roc <- augment(tree1, new_data = test) %>% 
+  roc_curve(truth = mentalissue, .pred_Yes) %>% 
+  mutate(model = "Tree1")
+
+tree2_roc <- augment(tree2, new_data = test) %>% 
+  roc_curve(truth = mentalissue, .pred_Yes) %>% 
+  mutate(model = "Tree2")
+
+bind_rows(tree0_roc, tree1_roc, tree2_roc) %>% 
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(linewidth = 1.2, alpha = 0.8) +
+  geom_abline(lty = 3, color = "gray50") +  
+  coord_equal() +
+  labs(
+    title = "ROC Curves Trees (test)",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+
+
+# XGBoost -----------------------------------------
+
+## xgb0 vanilla ------
+# vanilla first
+# first on train, test on test
+# no folds
+# Leaving boost_tree() empty uses tidymodels' built-in defaults 
+#trees = 15, 
+#tree_depth = 6, 
+#learn_rate = 0.3, 
+#min_n = 1
+
+# define recipe with numeric predictors
+xgb0_recipe <- recipe(mentalissue ~ ., data = train) |>
+  step_dummy(all_nominal_predictors()) 
+xgb0_recipe
+
+# define vanilla with defaults
+xgb0_spec <- boost_tree() |>
+  set_engine("xgboost") |>
+  set_mode("classification")
+xgb0_spec
+
+# combine into workflow
+xgb0_wflow <- workflow() |>
+  add_recipe(xgb0_recipe) |>
+  add_model(xgb0_spec)
+  # placeholder to add wts here
+xgb0_wflow
+
+# fit on train
+xgb0_fit <- fit(xgb0_wflow, data = train)
+xgb0_fit
+
+# see params
+xgb0_engine <- extract_fit_engine(xgb0_fit)
+xgb0_engine$params
+
+#attr(xgb0_engine, "params")
+
+# train perf?
+xgb0_fit |> 
+  augment(new_data = train)
+
+eval_mdl(xgb0_fit)
+eval_test(xgb0_fit)
+
+## xgb1 tuned ---------
+# a la julia https://juliasilge.com/blog/xgboost-tune-volleyball/
+# uses grid
+
+# model spec
+xgb1_spec <- boost_tree(
+  trees = 1000, #n_estimators: How many small decision trees the model builds one after another to fix past mistakes.
+  tree_depth = tune(), #max_depth: how many levesl of questions
+  min_n = tune(), #min_child_weight: min obs data in group to keep splitting
+  loss_reduction = tune(),  #gamma: how much splits actually needs to improve accuracy before keep making                   
+  sample_size = tune(), #subsample: % of train rows to pick to build trees
+  mtry = tune(),    #colsample: # of random predictors
+  learn_rate = tune()   #learning_rate: size of correction a tree makes to correct previous
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+xgb1_spec
+
+# use a space filling grid
+xgb1_grid <- grid_space_filling( #grid_latin_hypercube(
+  tree_depth(),
+  min_n(),
+  loss_reduction(),
+  sample_size = sample_prop(),
+  finalize(mtry(), train),
+  learn_rate(),
+  size = 500 #30
+)
+xgb1_grid
+summary(xgb1_grid)
+
+# setup the workflow
+xgb1_wflow <- workflow() |>
+  add_recipe(xgb0_recipe) |> # should be able to reuse and handles dummy
+  add_model(xgb1_spec)
+# placeholder to add wts here
+xgb1_wflow
+
+# tune with workflow, folds and grid
+num_cores <- detectCores() - 1 
+my_cluster <- makeCluster(num_cores)
+registerDoParallel(my_cluster)
+print(my_cluster)
+
+(start <- Sys.time())
+set.seed(67)
+xgb1_res <- tune_grid(
+  xgb1_wflow,
+  resamples = folds,
+  grid = xgb1_grid,
+  metrics = metric_set(bal_accuracy, accuracy, roc_auc),
+  control = control_grid(save_pred = TRUE, verbose = TRUE)
+)
+print(Sys.time() - start) #3 hrs
+
+stopCluster(my_cluster)
+registerDoSEQ()
+
+# explore results
+xgb1_res
+
+xgb1_res_metrics <- collect_metrics(xgb1_res) |> arrange(.metric)
+
+xgb1_res %>%
+  collect_metrics() %>%
+  filter(.metric == "roc_auc") %>%
+  select(mean, mtry:sample_size) %>%
+  pivot_longer(mtry:sample_size,
+               values_to = "value",
+               names_to = "parameter"
+  ) %>%
+  ggplot(aes(value, mean, color = parameter)) +
+  geom_point(alpha = 0.8, show.legend = FALSE) +
+  facet_wrap(~parameter, scales = "free_x") +
+  labs(x = NULL, y = "AUC")
+
+show_best(xgb1_res, metric = "roc_auc") #bal_acc maybe?
+show_best(xgb1_res, metric = "bal_accuracy") 
+
+best_auc <- select_best(xgb1_res, metric = "roc_auc")
+best_auc
+
+# finalize wkflow with selected params
+final_xgb1_wkflow <- finalize_workflow(
+  xgb1_wflow,
+  best_auc
+)
+
+# get final fit
+xgb1_final_fit <- fit(final_xgb1_wkflow, data = train)
+
+# predit and asses
+eval_mdl(xgb1_final_fit)
+eval_test(xgb1_final_fit)
+
+xgb1_final_fit |> augment(new_data = train)
+
+xgb1_final_fit |> augment(new_data = test)
+
+
+
+## xgb2 tuned with wts -------------
+# copy from ai
+
+# 0. Ensure `wts` is on `train` BEFORE creating `folds` (skip if already done)
+w <- sum(train$mentalissue == "No") / sum(train$mentalissue == "Yes")
+train <- train |>
+   mutate(wts = importance_weights(ifelse(mentalissue == "Yes", w, 1)))
+folds <- vfold_cv(train, v = 5, strata = mentalissue)
+
+# recreate receipe so it has wts
+xgb2_recipe <- recipe(mentalissue ~ ., data = train) |>
+  step_dummy(all_nominal_predictors()) 
+
+xgb2_spec <- boost_tree(
+  trees = 1000,            # n_estimators: How many small decision trees the model builds one after another to fix past mistakes.
+  tree_depth = tune(),     # max_depth: how many levels of questions
+  min_n = tune(),          # min_child_weight: min obs data in group to keep splitting
+  loss_reduction = tune(), # gamma: how much splits actually needs to improve accuracy before keep making                   
+  sample_size = tune(),    # subsample: % of train rows to pick to build trees
+  mtry = tune(),           # colsample: # of random predictors
+  learn_rate = tune()      # learning_rate: size of correction a tree makes to correct previous
+) |>
+  set_engine("xgboost") |>
+  set_mode("classification")
+
+# Use a space-filling grid
+# Tip: finalize mtry on the baked predictors (excluding outcome and wts) so dummy columns are counted accurately
+baked_predictors <- xgb0_recipe |>
+  prep() |>
+  bake(new_data = NULL) |>
+  select(-mentalissue, -any_of("wts"))
+
+xgb2_grid <- grid_space_filling(
+  tree_depth(),
+  min_n(),
+  loss_reduction(),
+  sample_size = sample_prop(),
+  finalize(mtry(), baked_predictors),
+  learn_rate(),
+  size = 500
+)
+
+# Setup the workflow WITH case weights
+xgb2_wflow <- workflow() |>
+  add_recipe(xgb2_recipe) |>
+  add_model(xgb2_spec) |>
+  add_case_weights(wts)
+
+# Tune with workflow, folds, and grid
+num_cores <- detectCores() - 1 
+my_cluster <- makeCluster(num_cores)
+registerDoParallel(my_cluster)
+print(my_cluster)
+
+(start <- Sys.time())
+set.seed(67)
+xgb2_res <- tune_grid(
+  xgb2_wflow,
+  resamples = folds,
+  grid = xgb2_grid,
+  metrics = metric_set(bal_accuracy, accuracy, roc_auc),
+  control = control_grid(
+    save_pred = TRUE,
+    verbose = TRUE,
+    event_level = "second" # Ensures roc_auc targets "Yes" (level 2)
+  )
+)
+print(Sys.time() - start) #25 mins
+
+stopCluster(my_cluster)
+registerDoSEQ()
+
+
+# explore results
+xgb2_res
+
+xgb2_res_metrics <- collect_metrics(xgb2_res) |> arrange(.metric)
+xgb2_res_metrics
+
+xgb2_res %>%
+  collect_metrics() %>%
+  filter(.metric == "roc_auc") %>%
+  select(mean, mtry:sample_size) %>%
+  pivot_longer(mtry:sample_size,
+               values_to = "value",
+               names_to = "parameter"
+  ) %>%
+  ggplot(aes(value, mean, color = parameter)) +
+  geom_point(alpha = 0.8, show.legend = FALSE) +
+  facet_wrap(~parameter, scales = "free_x") +
+  labs(x = NULL, y = "AUC")
+
+show_best(xgb2_res, metric = "roc_auc") #bal_acc maybe?
+show_best(xgb2_res, metric = "bal_accuracy") 
+
+best_auc <- select_best(xgb2_res, metric = "roc_auc")
+best_auc
+
+# finalize wkflow with selected params
+final_xgb2_wkflow <- finalize_workflow(
+  xgb2_wflow,
+  best_auc
+)
+
+# get final fit
+xgb2_final_fit <- fit(final_xgb2_wkflow, data = train)
+
+# predit and asses
+eval_mdl(xgb2_final_fit)
+eval_test(xgb2_final_fit)
+
+xgb2_final_fit |> augment(new_data = train)
+
+xgb2_final_fit |> augment(new_data = test)
+
+
+
+
+
+
+
 
 # Random Forests --------------------------------
 # 4fits
@@ -1449,6 +1866,7 @@ rf0_spec <- rand_forest() |>
 
 rf0 <- rf0_spec |> 
   fit(mentalissue ~ ., data = train)
+rf0
 
 eval_mdl(rf0)
 eval_test(rf0)
@@ -1769,6 +2187,234 @@ bind_rows(tree2_roc, lr2_roc, rf3_roc) %>%
   theme_minimal()
 
 
+# *** OJO: RF v2 12122026 with relevel ----------------
+
+# Set "Yes" as the first level (the event)
+# Opposite to what I have done all along
+hbsc_se$mentalissue <- relevel(hbsc_se$mentalissue, ref = "Yes")
+levels(hbsc_se$mentalissue)
+
+#split the data into train/test 
+set.seed(67)
+hbsc_se_split  <- initial_split(hbsc_se, prop = 8/10, strata = mentalissue)
+train <- training(hbsc_se_split)
+test <- testing(hbsc_se_split)
+
+folds <- vfold_cv(train, v = 5, strata = mentalissue)
+
+# just checking
+nrow(train) + nrow(test) == nrow(hbsc_se)
+table(train$mentalissue) / nrow(train)
+table(test$mentalissue) / nrow(test)
+
+
+
+## vanilla rf --------------
+# use defaults, fit on train, test on test
+# get acc, auc, roc, bacc
+
+# define model
+rf_spec <- rand_forest() |>
+  set_engine("ranger") |>
+  set_mode("classification")
+rf_spec
+
+# train model
+rf_fit <- fit(rf_spec, 
+              mentalissue ~ .,
+              data = train)
+rf_fit #500 trees, 3 Mtry, 10 node size
+
+# predict on train and test
+predictions_train <- predict(rf_fit, train) |>
+  mutate(true_class = train$mentalissue)
+head(predictions_train)
+
+predictions_test <- predict(rf_fit, test) |>
+  mutate(true_class = test$mentalissue)
+head(predictions_test)
+
+# confusion matrix for train and test
+train_matrix <- conf_mat(predictions_train, estimate = .pred_class, truth = true_class)
+train_matrix
+
+test_matrix <- conf_mat(predictions_test, estimate = .pred_class, truth = true_class)
+test_matrix
+
+# accuracy for train and test and visually compare with manual
+train_acc <- accuracy(predictions_train, estimate = .pred_class, truth = true_class)
+train_acc
+
+test_acc <- accuracy(predictions_test, estimate = .pred_class, truth = true_class)
+test_acc #lower by 10% so overfitting
+
+# get metrics the smarter way
+class_metrics <- metric_set(accuracy, sens, spec, bal_accuracy)
+
+predictions_train |> class_metrics(estimate = .pred_class, truth = true_class)
+
+predictions_test |> class_metrics(estimate = .pred_class, truth = true_class)
+
+# acc = overtif; sens or tpr goes down so bad; spec/tnr goes down but less important cause its neg
+# bac overfit
+
+# toca auc y roc so pred probs
+predictions_prob_train <- predict(rf_fit, train, type = "prob") |>
+  mutate(true_class = train$mentalissue)
+head(predictions_prob_train)
+
+auc_train <- roc_auc(predictions_prob_train, truth = true_class, .pred_Yes)
+auc_train
+
+roc_train <- roc_curve(predictions_prob_train, truth = true_class, .pred_Yes)
+autoplot(roc_train)
+
+# repeat on test
+predictions_prob_test <- predict(rf_fit, test, type = "prob") |>
+  mutate(true_class = test$mentalissue)
+head(predictions_prob_test)
+
+auc_test <- roc_auc(predictions_prob_test, truth = true_class, .pred_Yes)
+auc_test
+
+roc_test <- roc_curve(predictions_prob_test, truth = true_class, .pred_Yes)
+autoplot(roc_test)
+
+
+
+## rf tuned -----------------
+
+# create spec with tuning placeholders
+rf_spec <- rand_forest(mtry = tune(),
+                       trees = tune(),
+                       min_n = tune()) |>
+  set_engine("ranger") |>
+  set_mode("classification")
+rf_spec
+
+# create a small grid for tuning
+rf_params <- extract_parameter_set_dials(rf_spec) %>%
+  finalize(train %>% select(-mentalissue))
+
+#rf_grid <- grid_regular(rf_params,levels = 2)
+
+set.seed(67)
+rf_grid <- grid_space_filling(rf_params,size = 5) #change to 20 then 1000
+rf_grid
+
+# tune along the grid
+rf_tune_results <- tune_grid(rf_spec,
+                             mentalissue ~ .,
+                             resamples = folds,
+                             grid = rf_grid,
+                             metrics = class_metrics
+                             )
+
+autoplot(rf_tune_results)
+
+show_best(rf_tune_results, metric = "bal_accuracy")
+
+best_params <- select_best(rf_tune_results, metric = "bal_accuracy")
+best_params
+
+# 2. Plug those winning hyperparameters into your model specification
+final_spec <- finalize_model(rf_spec, best_params)
+
+# 3. Fit the finalized model on your full training data using the formula
+final_fit <- fit(final_spec, mentalissue ~ ., data = train)
+rf_fit <- final_fit #so below works
+
+# predict on train and test
+predictions_train <- predict(rf_fit, train) |>
+  mutate(true_class = train$mentalissue)
+head(predictions_train)
+
+predictions_test <- predict(rf_fit, test) |>
+  mutate(true_class = test$mentalissue)
+head(predictions_test)
+
+# confusion matrix for train and test
+train_matrix <- conf_mat(predictions_train, estimate = .pred_class, truth = true_class)
+train_matrix
+
+test_matrix <- conf_mat(predictions_test, estimate = .pred_class, truth = true_class)
+test_matrix
+
+# accuracy for train and test and visually compare with manual
+train_acc <- accuracy(predictions_train, estimate = .pred_class, truth = true_class)
+train_acc
+
+test_acc <- accuracy(predictions_test, estimate = .pred_class, truth = true_class)
+test_acc #lower by 10% so overfitting
+
+# get metrics the smarter way
+class_metrics <- metric_set(accuracy, sens, spec, bal_accuracy)
+
+predictions_train |> class_metrics(estimate = .pred_class, truth = true_class)
+
+predictions_test |> class_metrics(estimate = .pred_class, truth = true_class)
+
+# acc = overtif; sens or tpr goes down so bad; spec/tnr goes down but less important cause its neg
+# bac overfit
+
+# toca auc y roc so pred probs
+predictions_prob_train <- predict(rf_fit, train, type = "prob") |>
+  mutate(true_class = train$mentalissue)
+head(predictions_prob_train)
+
+auc_train <- roc_auc(predictions_prob_train, truth = true_class, .pred_Yes)
+auc_train
+
+roc_train <- roc_curve(predictions_prob_train, truth = true_class, .pred_Yes)
+autoplot(roc_train)
+
+# repeat on test
+predictions_prob_test <- predict(rf_fit, test, type = "prob") |>
+  mutate(true_class = test$mentalissue)
+head(predictions_prob_test)
+
+auc_test <- roc_auc(predictions_prob_test, truth = true_class, .pred_Yes)
+auc_test
+
+roc_test <- roc_curve(predictions_prob_test, truth = true_class, .pred_Yes)
+autoplot(roc_test)
+
+
+# # finalize wkflow to get final fit
+# final_rf1_wflow <- finalize_workflow(
+#   rf_tune_results, 
+#    select_best(rf_tune_results, metric = "bal_accuracy")
+#   )
+ 
+#select_best(rf1_res, metric = "roc_auc"))
+# 
+# rf1 <- fit(final_rf1_wflow, data = train)
+# 
+# eval_mdl(rf1)
+# eval_test(rf1)
+# 
+# 
+# # get eval metrics for folds for rf1 since i failed to do so above
+# best_rf_params <- select_best(rf1_res, metric = "roc_auc")
+# final_rf_wflow <- finalize_workflow(rf1_wflow, best_rf_params)
+# 
+# final_resample_results <- fit_resamples(
+#   final_rf_wflow,
+#   resamples = folds,
+#   metrics = metric_set(bal_accuracy, accuracy, roc_auc),
+#   control = control_resamples(save_workflow = TRUE, verbose = TRUE)
+# )
+# 
+# all_fold_metrics <- collect_metrics(final_resample_results, summarize = FALSE)
+# all_fold_metrics |> arrange(.metric)
+
+
+
+
+
+
+
+
 
 # SHAP ------------------------------------------
 
@@ -2077,5 +2723,12 @@ combined_sv_rf + plot_annotation(title = "rf3 Waterfall of YES vs NO")
 
 
 
+# recursos to proc ----------
+# https://app.datacamp.com/campus/courses/machine-learning-with-tree-based-models-in-r/boosted-trees-4?ex=1
+# https://www.r-bloggers.com/2020/05/using-xgboost-with-tidymodels/
+# https://juliasilge.com/blog/baseball-racing/
+# https://juliasilge.com/blog/shelter-animals/
+# https://juliasilge.com/blog/board-games/
+# https://juliasilge.com/blog/xgboost-tune-volleyball/
 
 
