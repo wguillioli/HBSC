@@ -1845,8 +1845,26 @@ xgb2_final_fit |> augment(new_data = train)
 
 xgb2_final_fit |> augment(new_data = test)
 
+## SHAP on XGB -----
+#library(tidymodels)
+#library(xgboost)
+#library(shapviz)
 
+# 1. Extract the raw xgboost engine from your fitted tidymodels workflow
+xgb_engine <- extract_fit_engine(xgb2_final_fit)
+xgb_engine
 
+# 2. Extract and bake the recipe on the data you want to explain
+# (Remove the outcome column so only predictors remain)
+xgb_recipe <- extract_recipe(xgb2_final_fit)
+X_matrix <- bake(xgb_recipe, new_data = test, all_predictors(), composition = "matrix")
+
+# 3. Calculate SHAP values directly using XGBoost's native TreeSHAP
+xgb_shp <- shapviz(xgb_engine, X_pred = X_matrix, X = bake(xgb_recipe, new_data = test, all_predictors()))
+
+# 4. Visualize (e.g., beeswarm plot)
+sv_importance(xgb_shp, kind = "beeswarm")
+#hug
 
 
 
@@ -2173,211 +2191,198 @@ bind_rows(rf0_roc, rf1_roc, rf2_roc, rf3_roc) %>%
 
 
 
-# ROCS Best of each -----------------
+## RF v2 12122026 with relevel ----------------
+# don't use
 
-bind_rows(tree2_roc, lr2_roc, rf3_roc) %>% 
-  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
-  geom_path(linewidth = 1.2, alpha = 0.4) +
-  geom_abline(lty = 3, color = "gray50") +  
-  coord_equal() +
-  labs(
-    title = "ROCs smashdown (test)",
-    color = "Model"
-  ) +
-  theme_minimal()
-
-
-# *** OJO: RF v2 12122026 with relevel ----------------
-
-# Set "Yes" as the first level (the event)
-# Opposite to what I have done all along
-hbsc_se$mentalissue <- relevel(hbsc_se$mentalissue, ref = "Yes")
-levels(hbsc_se$mentalissue)
-
-#split the data into train/test 
-set.seed(67)
-hbsc_se_split  <- initial_split(hbsc_se, prop = 8/10, strata = mentalissue)
-train <- training(hbsc_se_split)
-test <- testing(hbsc_se_split)
-
-folds <- vfold_cv(train, v = 5, strata = mentalissue)
-
-# just checking
-nrow(train) + nrow(test) == nrow(hbsc_se)
-table(train$mentalissue) / nrow(train)
-table(test$mentalissue) / nrow(test)
-
-
-
-## vanilla rf --------------
-# use defaults, fit on train, test on test
-# get acc, auc, roc, bacc
-
-# define model
-rf_spec <- rand_forest() |>
-  set_engine("ranger") |>
-  set_mode("classification")
-rf_spec
-
-# train model
-rf_fit <- fit(rf_spec, 
-              mentalissue ~ .,
-              data = train)
-rf_fit #500 trees, 3 Mtry, 10 node size
-
-# predict on train and test
-predictions_train <- predict(rf_fit, train) |>
-  mutate(true_class = train$mentalissue)
-head(predictions_train)
-
-predictions_test <- predict(rf_fit, test) |>
-  mutate(true_class = test$mentalissue)
-head(predictions_test)
-
-# confusion matrix for train and test
-train_matrix <- conf_mat(predictions_train, estimate = .pred_class, truth = true_class)
-train_matrix
-
-test_matrix <- conf_mat(predictions_test, estimate = .pred_class, truth = true_class)
-test_matrix
-
-# accuracy for train and test and visually compare with manual
-train_acc <- accuracy(predictions_train, estimate = .pred_class, truth = true_class)
-train_acc
-
-test_acc <- accuracy(predictions_test, estimate = .pred_class, truth = true_class)
-test_acc #lower by 10% so overfitting
-
-# get metrics the smarter way
-class_metrics <- metric_set(accuracy, sens, spec, bal_accuracy)
-
-predictions_train |> class_metrics(estimate = .pred_class, truth = true_class)
-
-predictions_test |> class_metrics(estimate = .pred_class, truth = true_class)
-
-# acc = overtif; sens or tpr goes down so bad; spec/tnr goes down but less important cause its neg
-# bac overfit
-
-# toca auc y roc so pred probs
-predictions_prob_train <- predict(rf_fit, train, type = "prob") |>
-  mutate(true_class = train$mentalissue)
-head(predictions_prob_train)
-
-auc_train <- roc_auc(predictions_prob_train, truth = true_class, .pred_Yes)
-auc_train
-
-roc_train <- roc_curve(predictions_prob_train, truth = true_class, .pred_Yes)
-autoplot(roc_train)
-
-# repeat on test
-predictions_prob_test <- predict(rf_fit, test, type = "prob") |>
-  mutate(true_class = test$mentalissue)
-head(predictions_prob_test)
-
-auc_test <- roc_auc(predictions_prob_test, truth = true_class, .pred_Yes)
-auc_test
-
-roc_test <- roc_curve(predictions_prob_test, truth = true_class, .pred_Yes)
-autoplot(roc_test)
-
-
-
-## rf tuned -----------------
-
-# create spec with tuning placeholders
-rf_spec <- rand_forest(mtry = tune(),
-                       trees = tune(),
-                       min_n = tune()) |>
-  set_engine("ranger") |>
-  set_mode("classification")
-rf_spec
-
-# create a small grid for tuning
-rf_params <- extract_parameter_set_dials(rf_spec) %>%
-  finalize(train %>% select(-mentalissue))
-
-#rf_grid <- grid_regular(rf_params,levels = 2)
-
-set.seed(67)
-rf_grid <- grid_space_filling(rf_params,size = 5) #change to 20 then 1000
-rf_grid
-
-# tune along the grid
-rf_tune_results <- tune_grid(rf_spec,
-                             mentalissue ~ .,
-                             resamples = folds,
-                             grid = rf_grid,
-                             metrics = class_metrics
-                             )
-
-autoplot(rf_tune_results)
-
-show_best(rf_tune_results, metric = "bal_accuracy")
-
-best_params <- select_best(rf_tune_results, metric = "bal_accuracy")
-best_params
-
-# 2. Plug those winning hyperparameters into your model specification
-final_spec <- finalize_model(rf_spec, best_params)
-
-# 3. Fit the finalized model on your full training data using the formula
-final_fit <- fit(final_spec, mentalissue ~ ., data = train)
-rf_fit <- final_fit #so below works
-
-# predict on train and test
-predictions_train <- predict(rf_fit, train) |>
-  mutate(true_class = train$mentalissue)
-head(predictions_train)
-
-predictions_test <- predict(rf_fit, test) |>
-  mutate(true_class = test$mentalissue)
-head(predictions_test)
-
-# confusion matrix for train and test
-train_matrix <- conf_mat(predictions_train, estimate = .pred_class, truth = true_class)
-train_matrix
-
-test_matrix <- conf_mat(predictions_test, estimate = .pred_class, truth = true_class)
-test_matrix
-
-# accuracy for train and test and visually compare with manual
-train_acc <- accuracy(predictions_train, estimate = .pred_class, truth = true_class)
-train_acc
-
-test_acc <- accuracy(predictions_test, estimate = .pred_class, truth = true_class)
-test_acc #lower by 10% so overfitting
-
-# get metrics the smarter way
-class_metrics <- metric_set(accuracy, sens, spec, bal_accuracy)
-
-predictions_train |> class_metrics(estimate = .pred_class, truth = true_class)
-
-predictions_test |> class_metrics(estimate = .pred_class, truth = true_class)
-
-# acc = overtif; sens or tpr goes down so bad; spec/tnr goes down but less important cause its neg
-# bac overfit
-
-# toca auc y roc so pred probs
-predictions_prob_train <- predict(rf_fit, train, type = "prob") |>
-  mutate(true_class = train$mentalissue)
-head(predictions_prob_train)
-
-auc_train <- roc_auc(predictions_prob_train, truth = true_class, .pred_Yes)
-auc_train
-
-roc_train <- roc_curve(predictions_prob_train, truth = true_class, .pred_Yes)
-autoplot(roc_train)
-
-# repeat on test
-predictions_prob_test <- predict(rf_fit, test, type = "prob") |>
-  mutate(true_class = test$mentalissue)
-head(predictions_prob_test)
-
-auc_test <- roc_auc(predictions_prob_test, truth = true_class, .pred_Yes)
-auc_test
-
-roc_test <- roc_curve(predictions_prob_test, truth = true_class, .pred_Yes)
-autoplot(roc_test)
+# # Set "Yes" as the first level (the event)
+# # Opposite to what I have done all along
+# hbsc_se$mentalissue <- relevel(hbsc_se$mentalissue, ref = "Yes")
+# levels(hbsc_se$mentalissue)
+# 
+# #split the data into train/test 
+# set.seed(67)
+# hbsc_se_split  <- initial_split(hbsc_se, prop = 8/10, strata = mentalissue)
+# train <- training(hbsc_se_split)
+# test <- testing(hbsc_se_split)
+# 
+# folds <- vfold_cv(train, v = 5, strata = mentalissue)
+# 
+# # just checking
+# nrow(train) + nrow(test) == nrow(hbsc_se)
+# table(train$mentalissue) / nrow(train)
+# table(test$mentalissue) / nrow(test)
+# 
+# 
+# 
+# ## vanilla rf --------------
+# # use defaults, fit on train, test on test
+# # get acc, auc, roc, bacc
+# 
+# # define model
+# rf_spec <- rand_forest() |>
+#   set_engine("ranger") |>
+#   set_mode("classification")
+# rf_spec
+# 
+# # train model
+# rf_fit <- fit(rf_spec, 
+#               mentalissue ~ .,
+#               data = train)
+# rf_fit #500 trees, 3 Mtry, 10 node size
+# 
+# # predict on train and test
+# predictions_train <- predict(rf_fit, train) |>
+#   mutate(true_class = train$mentalissue)
+# head(predictions_train)
+# 
+# predictions_test <- predict(rf_fit, test) |>
+#   mutate(true_class = test$mentalissue)
+# head(predictions_test)
+# 
+# # confusion matrix for train and test
+# train_matrix <- conf_mat(predictions_train, estimate = .pred_class, truth = true_class)
+# train_matrix
+# 
+# test_matrix <- conf_mat(predictions_test, estimate = .pred_class, truth = true_class)
+# test_matrix
+# 
+# # accuracy for train and test and visually compare with manual
+# train_acc <- accuracy(predictions_train, estimate = .pred_class, truth = true_class)
+# train_acc
+# 
+# test_acc <- accuracy(predictions_test, estimate = .pred_class, truth = true_class)
+# test_acc #lower by 10% so overfitting
+# 
+# # get metrics the smarter way
+# class_metrics <- metric_set(accuracy, sens, spec, bal_accuracy)
+# 
+# predictions_train |> class_metrics(estimate = .pred_class, truth = true_class)
+# 
+# predictions_test |> class_metrics(estimate = .pred_class, truth = true_class)
+# 
+# # acc = overtif; sens or tpr goes down so bad; spec/tnr goes down but less important cause its neg
+# # bac overfit
+# 
+# # toca auc y roc so pred probs
+# predictions_prob_train <- predict(rf_fit, train, type = "prob") |>
+#   mutate(true_class = train$mentalissue)
+# head(predictions_prob_train)
+# 
+# auc_train <- roc_auc(predictions_prob_train, truth = true_class, .pred_Yes)
+# auc_train
+# 
+# roc_train <- roc_curve(predictions_prob_train, truth = true_class, .pred_Yes)
+# autoplot(roc_train)
+# 
+# # repeat on test
+# predictions_prob_test <- predict(rf_fit, test, type = "prob") |>
+#   mutate(true_class = test$mentalissue)
+# head(predictions_prob_test)
+# 
+# auc_test <- roc_auc(predictions_prob_test, truth = true_class, .pred_Yes)
+# auc_test
+# 
+# roc_test <- roc_curve(predictions_prob_test, truth = true_class, .pred_Yes)
+# autoplot(roc_test)
+# 
+# 
+# 
+# ## rf tuned -----------------
+# 
+# # create spec with tuning placeholders
+# rf_spec <- rand_forest(mtry = tune(),
+#                        trees = tune(),
+#                        min_n = tune()) |>
+#   set_engine("ranger") |>
+#   set_mode("classification")
+# rf_spec
+# 
+# # create a small grid for tuning
+# rf_params <- extract_parameter_set_dials(rf_spec) %>%
+#   finalize(train %>% select(-mentalissue))
+# 
+# #rf_grid <- grid_regular(rf_params,levels = 2)
+# 
+# set.seed(67)
+# rf_grid <- grid_space_filling(rf_params,size = 5) #change to 20 then 1000
+# rf_grid
+# 
+# # tune along the grid
+# rf_tune_results <- tune_grid(rf_spec,
+#                              mentalissue ~ .,
+#                              resamples = folds,
+#                              grid = rf_grid,
+#                              metrics = class_metrics
+# )
+# 
+# autoplot(rf_tune_results)
+# 
+# show_best(rf_tune_results, metric = "bal_accuracy")
+# 
+# best_params <- select_best(rf_tune_results, metric = "bal_accuracy")
+# best_params
+# 
+# # 2. Plug those winning hyperparameters into your model specification
+# final_spec <- finalize_model(rf_spec, best_params)
+# 
+# # 3. Fit the finalized model on your full training data using the formula
+# final_fit <- fit(final_spec, mentalissue ~ ., data = train)
+# rf_fit <- final_fit #so below works
+# 
+# # predict on train and test
+# predictions_train <- predict(rf_fit, train) |>
+#   mutate(true_class = train$mentalissue)
+# head(predictions_train)
+# 
+# predictions_test <- predict(rf_fit, test) |>
+#   mutate(true_class = test$mentalissue)
+# head(predictions_test)
+# 
+# # confusion matrix for train and test
+# train_matrix <- conf_mat(predictions_train, estimate = .pred_class, truth = true_class)
+# train_matrix
+# 
+# test_matrix <- conf_mat(predictions_test, estimate = .pred_class, truth = true_class)
+# test_matrix
+# 
+# # accuracy for train and test and visually compare with manual
+# train_acc <- accuracy(predictions_train, estimate = .pred_class, truth = true_class)
+# train_acc
+# 
+# test_acc <- accuracy(predictions_test, estimate = .pred_class, truth = true_class)
+# test_acc #lower by 10% so overfitting
+# 
+# # get metrics the smarter way
+# class_metrics <- metric_set(accuracy, sens, spec, bal_accuracy)
+# 
+# predictions_train |> class_metrics(estimate = .pred_class, truth = true_class)
+# 
+# predictions_test |> class_metrics(estimate = .pred_class, truth = true_class)
+# 
+# # acc = overtif; sens or tpr goes down so bad; spec/tnr goes down but less important cause its neg
+# # bac overfit
+# 
+# # toca auc y roc so pred probs
+# predictions_prob_train <- predict(rf_fit, train, type = "prob") |>
+#   mutate(true_class = train$mentalissue)
+# head(predictions_prob_train)
+# 
+# auc_train <- roc_auc(predictions_prob_train, truth = true_class, .pred_Yes)
+# auc_train
+# 
+# roc_train <- roc_curve(predictions_prob_train, truth = true_class, .pred_Yes)
+# autoplot(roc_train)
+# 
+# # repeat on test
+# predictions_prob_test <- predict(rf_fit, test, type = "prob") |>
+#   mutate(true_class = test$mentalissue)
+# head(predictions_prob_test)
+# 
+# auc_test <- roc_auc(predictions_prob_test, truth = true_class, .pred_Yes)
+# auc_test
+# 
+# roc_test <- roc_curve(predictions_prob_test, truth = true_class, .pred_Yes)
+# autoplot(roc_test)
 
 
 # # finalize wkflow to get final fit
@@ -2385,7 +2390,7 @@ autoplot(roc_test)
 #   rf_tune_results, 
 #    select_best(rf_tune_results, metric = "bal_accuracy")
 #   )
- 
+
 #select_best(rf1_res, metric = "roc_auc"))
 # 
 # rf1 <- fit(final_rf1_wflow, data = train)
@@ -2407,6 +2412,24 @@ autoplot(roc_test)
 # 
 # all_fold_metrics <- collect_metrics(final_resample_results, summarize = FALSE)
 # all_fold_metrics |> arrange(.metric)
+
+
+
+
+# ROCS Best of each -----------------
+
+bind_rows(tree2_roc, lr2_roc, rf3_roc) %>% 
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(linewidth = 1.2, alpha = 0.4) +
+  geom_abline(lty = 3, color = "gray50") +  
+  coord_equal() +
+  labs(
+    title = "ROCs smashdown (test)",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+
 
 
 
